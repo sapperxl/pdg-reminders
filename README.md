@@ -1,3 +1,5 @@
+> **Fork note (sapperxl):** this fork adds spoken-time handling to v0.2.0: number words from speech-to-text ("Ten a.m.", "ten o'clock", "four thirty"), "for 4:30", a bare hour resolving to its next occurrence, and time-first sentences ("set a reminder for 10 o'clock to go to the dentist") scheduled directly. Upstream: https://github.com/fiendishly-delicious/fiendishly-good-reminders
+
 # Fiendishly Good Reminders
 
 Provides the reminder functionality that Home Assistant has long needed.  Reminders are announced at the exact time scheduled **to the second**. This integration keeps its own store, calculates the timing internally in Python, and is completely LLM independent.

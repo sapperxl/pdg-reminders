@@ -504,6 +504,7 @@ def _read_time(phrase: str, now: datetime, default_time: tuple[int, int]):
     grammar produces and go to the SAME arithmetic - two implementations of "every
     Thursday at 7" would not stay in step.
     """
+    phrase = _spoken_numbers(phrase)
     rest, bound = split_trailing_bound(phrase, now)
     slots: dict = {}
     first = len(rest)
@@ -572,6 +573,7 @@ def _read_time(phrase: str, now: datetime, default_time: tuple[int, int]):
     if not found or not slots:
         return rest.strip(), None, None
 
+    _sp_bare_hour_ampm(slots, now)
     lead = _LEAD_TAIL.sub("", rest[:first]).strip(" ,")
     if "recur" in slots or "recur_kind" in slots:
         got = recurrence_from_slots(now, _clean(slots), bound, default_time)
@@ -680,6 +682,140 @@ def describe(reminder, now: datetime) -> str:
         return (f"{reminder.text} {reminder.every_base} at {clock(reminder.due)}"
                 f"{reminder.every_bound}")
     return f"{reminder.text} at {clock(reminder.due)}{day_phrase(reminder.due, now)}"
+
+
+# ---------------------------------------------------------------- spoken times (local patch)
+# Whisper writes short answers as words - "Ten a.m.", "ten thirty", "ten o'clock" - and
+# the time regexes below only read digits. Rewrite the time-shaped number words into
+# digits first, so every caller of _read_time (the when question, the edit answer and
+# the fallback) understands them.
+
+_SP_HOURS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+}
+_SP_ONES = {k: v for k, v in _SP_HOURS.items() if v < 10}
+_SP_MINUTES = {f"oh {w}": n for w, n in _SP_ONES.items()}
+_SP_MINUTES.update({f"o {w}": n for w, n in _SP_ONES.items()})
+_SP_MINUTES.update({
+    "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+})
+for _tens_word, _tens in (("twenty", 20), ("thirty", 30), ("forty", 40), ("fifty", 50)):
+    _SP_MINUTES[_tens_word] = _tens
+    for _one_word, _one in _SP_ONES.items():
+        _SP_MINUTES[f"{_tens_word} {_one_word}"] = _tens + _one
+        _SP_MINUTES[f"{_tens_word}-{_one_word}"] = _tens + _one
+
+
+def _sp_alt(words) -> str:
+    return "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in sorted(words, key=len, reverse=True))
+
+
+_SP_HW = rf"(?P<h>{_sp_alt(_SP_HOURS)})"
+_SP_HA = rf"(?P<h>{_sp_alt(_SP_HOURS)}|\d{{1,2}})"
+_SP_MIN = rf"(?:[\s-]+(?P<mw>{_sp_alt(_SP_MINUTES)})|:(?P<md>\d{{2}}))?"
+_SP_AP = r"(?P<ap>[ap])\.?\s?m\.?(?![a-z])"
+_SP_OCLOCK = r"o\s?['’]?\s?clock"
+_SP_AFTER = r"(?=\s*(?:$|[.,!?]|(?:today|tonight|tomorrow|on|in|this|every|sharp)\b))"
+
+_SP_WITH_AMPM = re.compile(rf"\b{_SP_HW}{_SP_MIN}\s*{_SP_AP}", re.I)
+_SP_OCLOCK_RE = re.compile(rf"(?:\bat\s+)?\b{_SP_HA}{_SP_MIN}\s*{_SP_OCLOCK}\b", re.I)
+_SP_AT = re.compile(rf"\bat\s+{_SP_HW}{_SP_MIN}\b{_SP_AFTER}", re.I)
+_SP_BEFORE_DAY = re.compile(
+    rf"\b{_SP_HW}{_SP_MIN}\b(?=\s+(?:in\s+the|this|tomorrow|tonight)\b)", re.I)
+# "for 4:30" / "for four thirty" - a time with minutes after "for". Minutes are required,
+# so "for 10 minutes" and "for two weeks" are left alone.
+_SP_FOR = re.compile(
+    rf"\bfor\s+{_SP_HA}(?:[\s-]+(?P<mw>{_sp_alt(_SP_MINUTES)})|:(?P<md>\d{{2}}))\b"
+    r"(?!\s*(?:minutes?|mins?|hours?|days?|weeks?|months?|seconds?)\b)", re.I)
+_SP_ALONE = re.compile(rf"^\s*(?:at\s+)?{_SP_HA}{_SP_MIN}\s*[.!?]*\s*$", re.I)
+_SP_NOON = re.compile(r"\b(?:at\s+)?(?:noon|midday)\b", re.I)
+_SP_MIDNIGHT = re.compile(r"\b(?:at\s+)?midnight\b", re.I)
+
+
+def _sp_clock(match) -> str | None:
+    """"10" or "10:30" from a match of the patterns above. None for an impossible time."""
+    raw = match.group("h").lower()
+    hour = int(raw) if raw.isdigit() else _SP_HOURS.get(raw)
+    if hour is None or not 1 <= hour <= 12:
+        return None
+    minute = None
+    if match.group("md"):
+        minute = int(match.group("md"))
+    elif match.group("mw"):
+        minute = _SP_MINUTES.get(re.sub(r"\s+", " ", match.group("mw").lower()))
+    if minute is not None and not 0 <= minute <= 59:
+        return None
+    return f"{hour}" if minute is None else f"{hour}:{minute:02d}"
+
+
+def _spoken_numbers(phrase: str) -> str:
+    """Rewrite spoken clock times as digits the time regexes can read.
+
+    Only number words that are plainly a time are touched - followed by am/pm or
+    o'clock, after "at" at the end of a phrase or before a day word, or the whole
+    answer on their own - so "take one pill at nine pm" keeps its "one".
+    """
+    text = phrase or ""
+
+    def with_ampm(m):
+        clock_ = _sp_clock(m)
+        return m.group(0) if clock_ is None else f"{clock_} {m.group('ap').lower()}m"
+
+    def at_clock(m):
+        clock_ = _sp_clock(m)
+        return m.group(0) if clock_ is None else f"at {clock_}"
+
+    text = _SP_WITH_AMPM.sub(with_ampm, text)
+    text = _SP_OCLOCK_RE.sub(at_clock, text)
+    text = _SP_FOR.sub(at_clock, text)
+    text = _SP_AT.sub(at_clock, text)
+    text = _SP_BEFORE_DAY.sub(at_clock, text)
+    text = _SP_ALONE.sub(at_clock, text)
+    text = _SP_NOON.sub("at 12 pm", text)
+    text = _SP_MIDNIGHT.sub("at 12 am", text)
+    return text
+
+
+def _sp_bare_hour_ampm(slots: dict, now: datetime) -> None:
+    """A bare "at 10" means the next 10 o'clock, not always 10 in the morning."""
+    if (not slots.get("hour") or slots.get("ampm") or slots.get("daypart")
+            or "recur" in slots or "recur_kind" in slots
+            or "day_offset" in slots or "weekday" in slots):
+        return
+    hour, minute = int(slots["hour"]), int(slots.get("minute") or 0)
+    if not 1 <= hour <= 12:
+        return
+    morning = now.replace(hour=hour % 12, minute=minute, second=0, microsecond=0)
+    evening = morning + timedelta(hours=12)
+    slots["ampm"] = "am" if (morning > now or evening <= now) else "pm"
+
+
+_SP_FILLER = re.compile(
+    r"^(?:\s|,|\b(?:for|at|on|in\s+the|in|this|to\s+be|set\s+for)\b)+"
+    r"|(?:\s|,|\b(?:for|at|on|in\s+the|in|this|to)\b)+$", re.I)
+
+
+def _task_and_time(rest: str, now: datetime, default_time):
+    """(task, due, rrule) from a fallback sentence that put the time FIRST.
+
+    "for 10 o'clock to go to the dentist" -> ("go to the dentist", 10:00, None).
+    None when no time is in it, or nothing is left over to be the task.
+    """
+    said = _spoken_numbers((rest or "").strip().rstrip(".!?").strip())
+    _, due, rrule = _read_time(said, now, default_time)
+    if due is None:
+        return None
+    body, _ = split_trailing_bound(said, now)
+    for pattern in (_RE_REL, _RE_EVERY, _RE_PLURAL_WD, _RE_DAILY, _RE_COMPACT,
+                    _RE_CLOCK, _RE_DAYWORD, _RE_ONE_WD, _RE_DAYPART):
+        body = pattern.sub(" ", body, count=1)
+    body = re.sub(r"\s+", " ", body)
+    for _ in range(3):
+        body = _SP_FILLER.sub("", body).strip()
+    task = _task_only(body)
+    return (task, due, rrule) if task else None
 
 
 # ---------------------------------------------------------------- base handler
@@ -1895,6 +2031,34 @@ class ReminderFallbackIntent(ReminderIntent):
         text = _task_only(_text(intent_obj.slots, "fallback_rest"))
         if not text:
             return self._say(intent_obj, "No comprende, partner.")
+
+        # Local patch: a sentence that put the time first ("set a reminder for 10
+        # o'clock to go to the dentist") lands here. Schedule it instead of asking when.
+        lists_now = _lists(hass)
+        timed = None
+        if lists_now:
+            timed = _task_and_time(
+                _text(intent_obj.slots, "fallback_rest"), dt_util.now(),
+                self._default_time(manager or lists_now[0]),
+            )
+        if timed is not None:
+            task, due, rrule = timed
+            now = dt_util.now()
+            if ambiguous:
+                asked = self._ask_whose(hass, intent_obj, task, due, rrule)
+                if asked is not None:
+                    return asked
+            if manager is None:
+                return self._say(intent_obj, self._which_list(hass))
+            try:
+                reminder = manager.schedule(task, due, rrule)
+            except PastDue:
+                return self._say(intent_obj, "That time has already passed.")
+            except InvalidRule:
+                return self._say(intent_obj, "Beg pardon, I can't repeat one that often.")
+            whose = self._whose(hass, manager) or "you"
+            return self._say(
+                intent_obj, f"Alright, I'll remind {whose} to {describe(reminder, now)}.")
 
         if ambiguous:
             # Neither whose nor when was given. Both get asked, in that order - the
