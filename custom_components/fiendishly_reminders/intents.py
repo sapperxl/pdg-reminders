@@ -863,6 +863,49 @@ def _task_and_time(rest: str, now: datetime, default_time):
     return (task, due, rrule) if task else None
 
 
+_DAY_SLOTS = ("rel_num", "weekday", "day_offset", "tomorrow_morning")
+
+
+def split_day_offset(text: str, slots: dict) -> tuple[str, dict]:
+    """Local patch: a day offset swallowed into the task text.
+
+    "remind me to {reminder_text} at {hour} {ampm}" takes "call mom a week from today at
+    3 pm" with "call mom a week from today" as the task, and schedules it for today. Pull
+    "a week from today" / "in two weeks" back out of the text and into the slots, so the
+    clock time the sentence did capture lands on the right day. Left alone when the
+    sentence already named a day, or when nothing would be left to be the task.
+    """
+    if any(_slot(slots, key) is not None for key in _DAY_SLOTS):
+        return text, slots
+    days = None
+    match = None
+    for m in _RE_FROM.finditer(text):
+        number = _number(m.group("num"))
+        if number is None:
+            continue
+        unit = _REL_UNITS[m.group("unit").lower().rstrip("s")]
+        base = m.group("base").lower()
+        days = number * (7 if unit == "weeks" else 1) + (1 if base == "tomorrow" else 0)
+        match = m
+        break
+    if match is None:
+        for m in _RE_REL.finditer(text):
+            unit = _REL_UNITS.get(m.group("unit").lower().rstrip("s"))
+            number = _number(m.group("num"))
+            if number is None or unit not in ("days", "weeks"):
+                continue
+            days = number * (7 if unit == "weeks" else 1)
+            match = m
+            break
+    if match is None:
+        return text, slots
+    rest = re.sub(r"\s+", " ", text[:match.start()] + " " + text[match.end():]).strip()
+    rest = _LEAD_TAIL.sub("", rest).strip(" ,")
+    if not rest:
+        return text, slots
+    return rest, {**slots, "rel_num": {"value": days}, "rel_unit": {"value": "days"}}
+
+
 # ---------------------------------------------------------------- base handler
 
 
@@ -1118,6 +1161,7 @@ class SetReminderIntent(ReminderIntent):
             return self._say(intent_obj, "Beg pardon, I didn't catch what to remind you about.")
 
         now = dt_util.now()
+        text, slots = split_day_offset(text, slots)
         when = when_from_slots(now, slots, self._default_time(manager))
         if when is None:
             return self._say(intent_obj, "Beg pardon, I couldn't work out when.")

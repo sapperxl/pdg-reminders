@@ -118,6 +118,31 @@ check("slots: 3 days, no time",
 check("slots: 20 minutes",
       it.when_from_slots(NOW, slots(rel_num=20, rel_unit="minutes"), BARE), NOW + datetime.timedelta(minutes=20))
 
+# ---------------------------------------------------------------- swallowed into the task
+# "remind me to {reminder_text} at {hour} {ampm}" puts the offset inside the task text.
+def structured(text, **kw):
+    """What the one-off sentence schedules: (task, due)."""
+    task, got = it.split_day_offset(text, slots(reminder_text=text, **kw))
+    return task, it.when_from_slots(NOW, got, BARE)
+
+check("task: a week from today, at 3 pm",
+      structured("call mom a week from today", hour=3, ampm="pm"), ("call mom", on(12,12,15,0)))
+check("task: in two weeks, at 3 pm",
+      structured("test the weeks fix again in two weeks", hour=3, ampm="pm"),
+      ("test the weeks fix again", on(12,19,15,0)))
+check("task: in 3 days, at 5 pm",
+      structured("test the days fix in 3 days", hour=5, ampm="pm"), ("test the days fix", on(12,8,17,0)))
+check("task: a week from tomorrow, at 9 am",
+      structured("call mom a week from tomorrow", hour=9, ampm="am"), ("call mom", on(12,13,9,0)))
+check("task: offset first",
+      structured("in two weeks call mom", hour=3, ampm="pm"), ("call mom", on(12,19,15,0)))
+check("task: minutes are left in the text",
+      structured("boil eggs in 10 minutes", hour=3, ampm="pm"), ("boil eggs in 10 minutes", on(12,5,15,0)))
+check("task: a named weekday wins, text untouched",
+      it.split_day_offset("call mom in two weeks", slots(weekday=4))[0], "call mom in two weeks")
+check("task: nothing left over, text untouched",
+      it.split_day_offset("a week from today", slots())[0], "a week from today")
+
 # ---------------------------------------------------------------- the read-back
 check("read-back a week out names the date", it.day_phrase(on(12,12,8,15), NOW), " on Saturday, December 12")
 check("read-back within the week names the day", it.day_phrase(on(12,8,8,15), NOW), " on Tuesday")
