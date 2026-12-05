@@ -138,6 +138,14 @@ check("task: offset first",
       structured("in two weeks call mom", hour=3, ampm="pm"), ("call mom", on(12,19,15,0)))
 check("task: minutes are left in the text",
       structured("boil eggs in 10 minutes", hour=3, ampm="pm"), ("boil eggs in 10 minutes", on(12,5,15,0)))
+check("task: sentence said 'today', text ends 'a week from'",
+      structured("call mom a week from", hour=3, ampm="pm"), ("call mom", on(12,12,15,0)))
+check("task: sentence said 'today' as day_offset 0",
+      structured("call mom a week from", hour=3, ampm="pm", day_offset=0), ("call mom", on(12,12,15,0)))
+check("task: sentence said 'tomorrow', text ends 'a week from'",
+      structured("call mom a week from", hour=9, ampm="am", day_offset=1), ("call mom", on(12,13,9,0)))
+check("task: plain tomorrow is left alone",
+      structured("call mom", hour=9, ampm="am", day_offset=1), ("call mom", on(12,6,9,0)))
 check("task: a named weekday wins, text untouched",
       it.split_day_offset("call mom in two weeks", slots(weekday=4))[0], "call mom in two weeks")
 check("task: nothing left over, text untouched",

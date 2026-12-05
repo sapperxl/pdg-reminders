@@ -863,7 +863,9 @@ def _task_and_time(rest: str, now: datetime, default_time):
     return (task, due, rrule) if task else None
 
 
-_DAY_SLOTS = ("rel_num", "weekday", "day_offset", "tomorrow_morning")
+_DAY_SLOTS = ("rel_num", "weekday", "tomorrow_morning")
+# "call mom a week from" - what is left when the sentence itself said "today"/"tomorrow".
+_RE_FROM_TAIL = re.compile(r"\b(?P<num>\d+|[a-z]+)\s+(?P<unit>days?|weeks?)\s+from\s*$", re.I)
 
 
 def split_day_offset(text: str, slots: dict) -> tuple[str, dict]:
@@ -872,10 +874,28 @@ def split_day_offset(text: str, slots: dict) -> tuple[str, dict]:
     "remind me to {reminder_text} at {hour} {ampm}" takes "call mom a week from today at
     3 pm" with "call mom a week from today" as the task, and schedules it for today. Pull
     "a week from today" / "in two weeks" back out of the text and into the slots, so the
-    clock time the sentence did capture lands on the right day. Left alone when the
-    sentence already named a day, or when nothing would be left to be the task.
+    clock time the sentence did capture lands on the right day. A sentence that spells out
+    "today" or "tomorrow" leaves just "a week from" on the end; the day it named is then
+    where the week is counted from. Left alone when the sentence already named a weekday
+    or an offset, or when nothing would be left to be the task.
     """
     if any(_slot(slots, key) is not None for key in _DAY_SLOTS):
+        return text, slots
+
+    def moved(match, days):
+        rest = re.sub(r"\s+", " ", text[:match.start()] + " " + text[match.end():]).strip()
+        rest = _LEAD_TAIL.sub("", rest).strip(" ,")
+        if not rest:
+            return text, slots
+        out = {k: v for k, v in slots.items() if k != "day_offset"}
+        out.update(rel_num={"value": days}, rel_unit={"value": "days"})
+        return rest, out
+
+    if (m := _RE_FROM_TAIL.search(text)) and (number := _number(m.group("num"))) is not None:
+        unit = _REL_UNITS[m.group("unit").lower().rstrip("s")]
+        return moved(m, number * (7 if unit == "weeks" else 1) + _int(slots, "day_offset", 0))
+
+    if _slot(slots, "day_offset") is not None:
         return text, slots
     days = None
     match = None
@@ -899,11 +919,7 @@ def split_day_offset(text: str, slots: dict) -> tuple[str, dict]:
             break
     if match is None:
         return text, slots
-    rest = re.sub(r"\s+", " ", text[:match.start()] + " " + text[match.end():]).strip()
-    rest = _LEAD_TAIL.sub("", rest).strip(" ,")
-    if not rest:
-        return text, slots
-    return rest, {**slots, "rel_num": {"value": days}, "rel_unit": {"value": "days"}}
+    return moved(match, days)
 
 
 # ---------------------------------------------------------------- base handler
