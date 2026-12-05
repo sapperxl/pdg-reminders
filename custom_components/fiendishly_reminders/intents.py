@@ -218,11 +218,18 @@ def when_from_slots(now: datetime, slots: dict,
     rel_num = _int(slots, "rel_num")
     if rel_num is not None:
         unit = _text(slots, "rel_unit", "minutes")
+        # Local patch: days and weeks name a DAY, not a stopwatch. "In 3 days at 5 pm" is
+        # 5 pm that day, and with no time said it is the default time, as "on Friday" is.
+        if unit in ("days", "weeks"):
+            days = rel_num * (7 if unit == "weeks" else 1)
+            h24, minute = _resolve_time(slots, default_time)
+            return (now + timedelta(days=days)).replace(
+                hour=h24, minute=minute, second=0, microsecond=0
+            )
         step = {
             "seconds": timedelta(seconds=rel_num),
             "minutes": timedelta(minutes=rel_num),
             "hours": timedelta(hours=rel_num),
-            "days": timedelta(days=rel_num),
         }.get(unit)
         if step is None:
             return None
@@ -468,7 +475,14 @@ _ANSWER_MODES = (
 # Pieces of a time expression, found anywhere in the phrase rather than in a fixed
 # order - "10 pm Sundays" and "Sundays at 10 pm" are the same request.
 _RE_REL = re.compile(
-    r"\bin\s+(?P<num>\d+|[a-z]+)\s+(?P<unit>seconds?|secs?|minutes?|mins?|hours?|days?)\b", re.I)
+    r"\bin\s+(?P<num>\d+|[a-z]+)\s+(?P<unit>seconds?|secs?|minutes?|mins?|hours?|days?|weeks?)\b",
+    re.I)
+# Local patch: "a week from today", "two weeks from now", "3 days from tomorrow".
+_RE_FROM = re.compile(
+    r"\b(?P<num>\d+|[a-z]+)\s+(?P<unit>days?|weeks?)\s+from\s+"
+    r"(?P<base>today|tonight|tomorrow|now)\b", re.I)
+_REL_UNITS = {"sec": "seconds", "second": "seconds", "min": "minutes", "minute": "minutes",
+              "hour": "hours", "day": "days", "week": "weeks"}
 _RE_EVERY = re.compile(
     rf"\bevery\s+(?:(?P<wd>{_WD})s?|(?P<kind>days?|weekdays?|weekends?)|(?P<dp>{_DAYPARTS}))\b", re.I)
 # A plural weekday IS a recurrence: "Sundays" means every Sunday.
@@ -509,22 +523,49 @@ def _read_time(phrase: str, now: datetime, default_time: tuple[int, int]):
     slots: dict = {}
     first = len(rest)
     found = False
+    # What is still to be read. A matched day offset is blanked out of it (same length,
+    # so positions still line up with `rest`) - otherwise the "tomorrow" in "a week from
+    # tomorrow" would be read a second time as a day of its own.
+    scan = rest
 
     def take(match, index_from=None):
         nonlocal first, found
         found = True
         first = min(first, match.start() if index_from is None else index_from)
 
-    if m := _RE_REL.search(rest):
+    def blank(match) -> str:
+        return scan[:match.start()] + " " * (match.end() - match.start()) + scan[match.end():]
+
+    for m in _RE_FROM.finditer(scan):
         number = _number(m.group("num"))
-        unit = {"sec": "seconds", "second": "seconds", "min": "minutes", "minute": "minutes",
-                "hour": "hours", "day": "days"}.get(m.group("unit").lower().rstrip("s"))
+        if number is None:
+            continue
+        take(m)
+        unit = _REL_UNITS[m.group("unit").lower().rstrip("s")]
+        base = m.group("base").lower()
+        days = number * (7 if unit == "weeks" else 1) + (1 if base == "tomorrow" else 0)
+        slots.update(rel_num=days, rel_unit="days")
+        if base == "tonight":
+            slots["daypart"] = "night"
+        scan = blank(m)
+        break
+
+    if "rel_num" not in slots and (m := _RE_REL.search(scan)):
+        number = _number(m.group("num"))
+        unit = _REL_UNITS.get(m.group("unit").lower().rstrip("s"))
         if number is not None and unit:
             take(m)
-            when = when_from_slots(now, _clean({"rel_num": number, "rel_unit": unit}), default_time)
-            return rest[:first].strip(), when, None
+            if unit not in ("days", "weeks"):
+                when = when_from_slots(now, _clean({"rel_num": number, "rel_unit": unit}),
+                                       default_time)
+                return rest[:first].strip(), when, None
+            # Days and weeks carry on, to pick up a time: "in 3 days at 5 pm".
+            slots.update(rel_num=number, rel_unit=unit)
+            scan = blank(m)
 
-    if m := _RE_EVERY.search(rest):
+    if "rel_num" in slots:
+        pass
+    elif m := _RE_EVERY.search(scan):
         take(m)
         if m.group("wd"):
             slots["recur"] = "weekly"
@@ -534,39 +575,39 @@ def _read_time(phrase: str, now: datetime, default_time: tuple[int, int]):
         else:
             slots["recur_kind"] = "daily"
             slots["daypart"] = m.group("dp").lower()
-    elif m := _RE_PLURAL_WD.search(rest):
+    elif m := _RE_PLURAL_WD.search(scan):
         take(m)
         slots["recur"] = "weekly"
         slots["weekday"] = _WEEKDAY_WORDS[m.group("wd").lower()]
-    elif m := _RE_DAILY.search(rest):
+    elif m := _RE_DAILY.search(scan):
         take(m)
         slots["recur_kind"] = "daily"
         if m.group(0).lower() == "nightly":
             slots["daypart"] = "night"
 
-    if m := _RE_COMPACT.search(rest):
+    if m := _RE_COMPACT.search(scan):
         take(m)
         slots.update(hour=m.group("h"), minute=m.group("m"), ampm=_ampm(m.group("ap")))
-    elif m := _RE_CLOCK.search(rest):
+    elif m := _RE_CLOCK.search(scan):
         take(m)
         slots.update(hour=m.group("h") or m.group("h2"),
                      minute=m.group("m") or m.group("m2"),
                      ampm=_ampm(m.group("ap")))
 
-    if "recur" not in slots and "recur_kind" not in slots:
-        if m := _RE_DAYWORD.search(rest):
+    if "recur" not in slots and "recur_kind" not in slots and "rel_num" not in slots:
+        if m := _RE_DAYWORD.search(scan):
             take(m)
             day = m.group("day").lower()
             if day == "tomorrow":
                 slots["day_offset"] = 1
             elif day == "tonight" and not slots.get("ampm"):
                 slots["ampm"] = "pm"
-        elif m := _RE_ONE_WD.search(rest):
+        elif m := _RE_ONE_WD.search(scan):
             take(m)
             slots["weekday"] = _WEEKDAY_WORDS[m.group("wd").lower()]
 
     if not slots.get("daypart"):
-        if m := _RE_DAYPART.search(rest):
+        if m := _RE_DAYPART.search(scan):
             take(m)
             slots["daypart"] = m.group("dp").lower()
 
@@ -642,6 +683,10 @@ def day_phrase(when: datetime, now: datetime) -> str:
         return ""
     if when.date() == (now + timedelta(days=1)).date():
         return " tomorrow"
+    # Local patch: a week or more out, the weekday alone names the wrong one -
+    # "on Saturday" said on a Saturday sounds like today.
+    if (when.date() - now.date()).days >= 7:
+        return f" on {DAY_NAMES[when.weekday()]}, {MONTH_NAMES[when.month - 1]} {when.day}"
     return f" on {DAY_NAMES[when.weekday()]}"
 
 
@@ -782,7 +827,7 @@ def _sp_bare_hour_ampm(slots: dict, now: datetime) -> None:
     """A bare "at 10" means the next 10 o'clock, not always 10 in the morning."""
     if (not slots.get("hour") or slots.get("ampm") or slots.get("daypart")
             or "recur" in slots or "recur_kind" in slots
-            or "day_offset" in slots or "weekday" in slots):
+            or "day_offset" in slots or "weekday" in slots or "rel_num" in slots):
         return
     hour, minute = int(slots["hour"]), int(slots.get("minute") or 0)
     if not 1 <= hour <= 12:
@@ -808,7 +853,7 @@ def _task_and_time(rest: str, now: datetime, default_time):
     if due is None:
         return None
     body, _ = split_trailing_bound(said, now)
-    for pattern in (_RE_REL, _RE_EVERY, _RE_PLURAL_WD, _RE_DAILY, _RE_COMPACT,
+    for pattern in (_RE_FROM, _RE_REL, _RE_EVERY, _RE_PLURAL_WD, _RE_DAILY, _RE_COMPACT,
                     _RE_CLOCK, _RE_DAYWORD, _RE_ONE_WD, _RE_DAYPART):
         body = pattern.sub(" ", body, count=1)
     body = re.sub(r"\s+", " ", body)

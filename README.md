@@ -1,4 +1,4 @@
-> **Fork note (sapperxl):** this fork adds spoken-time handling to v0.2.0: number words from speech-to-text ("Ten a.m.", "ten o'clock", "four thirty"), "for 4:30", a bare hour resolving to its next occurrence, and time-first sentences ("set a reminder for 10 o'clock to go to the dentist") scheduled directly. Upstream: https://github.com/fiendishly-delicious/fiendishly-good-reminders
+> **Fork note (sapperxl):** this fork adds spoken-time handling to v0.2.0: number words from speech-to-text ("Ten a.m.", "ten o'clock", "four thirty"), "for 4:30", a bare hour resolving to its next occurrence, and time-first sentences ("set a reminder for 10 o'clock to go to the dentist") scheduled directly; days and weeks out ("a week from today", "in two weeks", "a week from tomorrow at 3 pm", "in 3 days at 5 pm"), which land at the time said or the default time, with a read-back that names the date a week or more out. Upstream: https://github.com/fiendishly-delicious/fiendishly-good-reminders
 
 # Fiendishly Good Reminders
 
